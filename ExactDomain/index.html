@@ -1276,7 +1276,7 @@ function renderTopicView() {
     <button class="btn sm" id="fbtn" data-act="filters">${filterBtnLabel()}</button></div>
     <div class="filters" id="filters"${UI.showFilters ? '' : ' hidden'}>${filtersHtml()}</div>
     <div id="count"></div>
-    <details class="add"><summary>＋ Add known domain</summary><div class="line"><input id="addDom" type="text" placeholder="example.com" autocapitalize="off" spellcheck="false"><button class="btn" data-act="addDom">Add</button></div></details>
+    <details class="add"><summary>＋ Add / update domain or direct link</summary><div class="line"><input id="addDom" type="text" placeholder="example.com or full product URL" autocapitalize="off" autocorrect="off" spellcheck="false"><button class="btn" data-act="addDom">Save</button></div></details>
     <div class="qnote">Quality Companies uses your criteria as a conservative, best-effort web screen. Tap “Assess quality” to evaluate unassessed domains; results are cached.</div>
     <div class="rows" id="rows"></div><div id="more-wrap"></div>`;
   renderRows(); renderQualityRun();
@@ -1315,6 +1315,7 @@ function moreHtml(r) {
   const t = DB.topics[UI.topicId], d = r.domain, oc = ocOf(d,t), x = dtOf(d,t) || {}, showDet = stOf(d,t) === 'delivery' || hasDetail(x) || UI.detOpen.has(d);
   const seg = [['approved', 'Approved / refunded'], ['rejected', 'Rejected'], ['', 'Unrated']].map(([k, l]) => `<button class="${oc === k ? 'on ' + k : ''}" data-act="oc" data-v="${k}">${l}</button>`).join('');
   return `<div class="more"><div class="seg" role="group" aria-label="Outcome">${seg}</div>
+    <label>Direct link<input type="text" data-link value="${esc(r.url || '')}" placeholder="https://example.com/product-page" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
     <div class="two"><label>Difficulty<select data-chg="df">${optHtml(DIFF_OPTS, effDiff(d,t))}</select></label>
     <label>Status<select data-chg="st">${optHtml(STATUS_OPTS, stOf(d,t))}</select></label></div>
     ${showDet ? `<div class="det"><label>Order number<input type="text" data-inp="orderNumber" value="${esc(x.orderNumber || '')}"></label>
@@ -1390,14 +1391,67 @@ function topicCsv() {
   const t = DB.topics[UI.topicId];
   if (t) download(`exactdomain-${slug(t.query)}-${stamp()}.csv`, csvFor([t]), 'text/csv');
 }
+function setDirectLink(d, raw) {
+  const t = DB.topics[UI.topicId], r = t && findResult(t, d);
+  if (!r) return;
+  const val = String(raw || '').trim();
+  if (!val) { toast('Direct link cannot be blank'); refreshRow(d); return; }
+  const url = safeUrl(val), linkDomain = domainOf(val);
+  if (!url) { toast('Enter a full link starting with http:// or https://'); refreshRow(d); return; }
+  if (linkDomain !== d) {
+    toast('That link belongs to ' + linkDomain + ', not ' + d + '.');
+    refreshRow(d);
+    return;
+  }
+  r.url = url;
+  r.updatedAt = now();
+  artCache.delete(r);
+  t.updatedAt = now();
+  saveNow();
+  refreshRow(d);
+  toast('Direct link updated for ' + d);
+}
+
 function addKnown() {
-  const t = DB.topics[UI.topicId], inp = $('#addDom'), raw = inp.value.trim(), d = domainOf(raw);
-  if (!d || !d.includes('.')) { toast('Enter a domain like example.com'); return; }
-  if (findResult(t, d)) { toast(d + ' is already in this topic'); return; }
-  pushResult(t, { domain: d, url: safeUrl(raw) || 'https://' + d + '/', title: '', snippet: '', foundAt: now(), sourceGl: '', usFocused: false, manualKnown: true, manualSource: 'user' });
-  t.updatedAt = now(); saveNow(); inp.value = '';
-  UI.find = d; $('#find').value = d; renderRows();
-  toast('Added ' + d + ' — showing it via Find; clear Find to see all');
+  const t = DB.topics[UI.topicId], inp = $('#addDom'), raw = inp.value.trim(), d = domainOf(raw), full = safeUrl(raw);
+  if (!d || !d.includes('.')) { toast('Enter a domain or full URL, like example.com/product'); return; }
+
+  const existing = findResult(t, d);
+  if (existing) {
+    if (full) {
+      existing.url = full;
+      existing.updatedAt = now();
+      existing.manualKnown = existing.manualKnown || false;
+      artCache.delete(existing);
+      t.updatedAt = now();
+      saveNow();
+      inp.value = '';
+      toast('Updated the direct link for ' + d + '. If it is hidden, clear the active filters to see it.', 5000);
+      renderRows();
+      return;
+    }
+    toast(d + ' is already in this topic. Paste the full product URL here to update its ↗ direct link.', 5000);
+    return;
+  }
+
+  pushResult(t, {
+    domain: d,
+    url: full || 'https://' + d + '/',
+    title: '',
+    snippet: '',
+    foundAt: now(),
+    sourceGl: '',
+    usFocused: false,
+    manualKnown: true,
+    manualSource: 'user'
+  });
+  t.updatedAt = now();
+  saveNow();
+  inp.value = '';
+  UI.find = d;
+  if ($('#find')) $('#find').value = d;
+  renderRows();
+  toast(full ? 'Added ' + d + ' with its direct product link.' : 'Added ' + d + '. Open the row anytime to add a direct product link.', 4500);
 }
 function exportJson() {
   saveNow();
@@ -1463,6 +1517,7 @@ function init() {
   });
   document.addEventListener('change', e => {
     const el = e.target, k = el.dataset.chg;
+    if (el.dataset.link !== undefined) { setDirectLink(rowDomain(el), el.value); return; }
     if (!k) { if (el.id === 'usOnly') persistForm(); return; }
     if (k === 'flt') { S()[el.dataset.k] = el.value; saveNow(); UI.limit = CHUNK; renderRows(); }
     else if (k === 'hide') { S().hideArticles = el.checked; saveNow(); UI.limit = CHUNK; renderRows(); }
@@ -1476,6 +1531,7 @@ function init() {
   });
   $('#form').addEventListener('submit', e => { e.preventDefault(); startSearch(); });
   $('#keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveKey(); } });
+  document.addEventListener('keydown', e => { if (e.target && e.target.id === 'addDom' && e.key === 'Enter') { e.preventDefault(); addKnown(); } });
   $('#importFile').addEventListener('change', e => { const file = e.target.files[0]; e.target.value = ''; if (file) importFile(file); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && dirty) saveNow();
