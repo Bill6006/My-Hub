@@ -173,7 +173,7 @@ const KEY_API = 'exactDomainSearch.serperKey';
 const KEY_SNAP = 'exactDomainSearch.v4.snapshot';
 const KEY_SNAP_AT = 'exactDomainSearch.v4.snapshotAt';
 const KEY_PRE = 'exactDomainSearch.v4.premigrate';
-const SCHEMA = 2, SEED_VERSION = 2;
+const SCHEMA = 3, SEED_VERSION = 3;
 const ENDPOINT = 'https://google.serper.dev/search';
 const MAX_CALLS = 100, MAX_EMPTY = 25, CHUNK = 60, SNAP_EVERY = 10 * 60 * 1000, DEFAULT_CREDITS = 2400;
 
@@ -335,6 +335,34 @@ function normQuality(v) {
   });
   return { status, score: Math.max(0, Math.min(100, Math.round(num(v.score)))), coverage: Math.max(0, Math.min(100, Math.round(num(v.coverage)))), checkedAt: num(v.checkedAt), factors, source: str(v.source || 'serper-quality-v1') };
 }
+function normAnnotation(v) {
+  if (!v || typeof v !== 'object') return null;
+  const review = normReview(v.review);
+  const outcome = normOutcome(v.outcome);
+  const difficulty = normDiff(v.difficulty ?? v.rating);
+  const status = normStatus(v.status);
+  const details = normDetail(v.details || v);
+  const out = {};
+  if (review) out.review = review;
+  if (outcome) out.outcome = outcome;
+  if (difficulty) out.difficulty = difficulty;
+  if (status) out.status = status;
+  if (details && (details.orderNumber || details.price || details.notes)) out.details = { orderNumber:details.orderNumber||'', price:details.price||'', notes:details.notes||'' };
+  return Object.keys(out).length ? out : null;
+}
+function mergeAnnotation(dst, src) {
+  if (!src) return dst || {};
+  const out = dst ? { ...dst } : {};
+  if (src.review !== undefined && src.review !== '') out.review = src.review;
+  if (src.outcome !== undefined && src.outcome !== '') out.outcome = src.outcome;
+  if (src.difficulty !== undefined && src.difficulty !== '') out.difficulty = src.difficulty;
+  if (src.status !== undefined && src.status !== '') out.status = src.status;
+  if (src.details) {
+    out.details = { ...(out.details || {orderNumber:'',price:'',notes:''}) };
+    ['orderNumber','price','notes'].forEach(k => { if (src.details[k] !== '' && src.details[k] != null) out.details[k] = src.details[k]; });
+  }
+  return out;
+}
 const pick = (v, allowed) => allowed.find(a => a.toLowerCase() === String(v ?? '').toLowerCase()) || 'all';
 function normCountry(v) {
   v = String(v ?? '').toLowerCase();
@@ -374,7 +402,7 @@ const newDB = () => ({ version: 4, topics: {}, settings: defSettings(), meta: { 
 function newTopic(q, terms) {
   const query = cleanTerm(q), anyTerms = uniq(terms || []), t = now();
   return {
-    id: 't_' + hash(topicKey(query, anyTerms)), query, anyTerms, results: [],
+    id: 't_' + hash(topicKey(query, anyTerms)), query, anyTerms, results: [], annotations: {},
     state: { cursor: 0, usCursor: 0, totalCalls: 0, totalRuns: 0, lastStrategy: '', lastPage: 0, operatorRestricted: false },
     createdAt: t, updatedAt: t
   };
@@ -430,6 +458,8 @@ function normTopic(t) {
     createdAt: num(t.createdAt, now()), updatedAt: num(t.updatedAt, num(t.createdAt, now()))
   };
   (Array.isArray(t.results) ? t.results : []).forEach(r => addResult(topic, normResult(r)));
+  topic.annotations = {};
+  eachEntry(t.annotations, (d, v) => { const x = normAnnotation(v); if (x) topic.annotations[d] = x; });
   return topic;
 }
 function mergeTopic(dst, src) {
@@ -439,6 +469,8 @@ function mergeTopic(dst, src) {
   if (b.totalCalls > a.totalCalls) { a.lastStrategy = b.lastStrategy; a.lastPage = b.lastPage; }
   ['cursor', 'usCursor', 'totalCalls', 'totalRuns'].forEach(k => { a[k] = Math.max(a[k], b[k]); });
   a.operatorRestricted = a.operatorRestricted || b.operatorRestricted;
+  dst.annotations = dst.annotations || {};
+  Object.entries(src.annotations || {}).forEach(([d, v]) => { dst.annotations[d] = mergeAnnotation(dst.annotations[d], v); });
   dst.createdAt = Math.min(dst.createdAt, src.createdAt); dst.updatedAt = Math.max(dst.updatedAt, src.updatedAt);
   return added;
 }
@@ -464,15 +496,28 @@ function normalizeDB(raw) {
   s.statusFilter = normStatusFilter(rs.statusFilter);
   s.qualityFilter = pick(rs.qualityFilter, ['all', 'quality', 'below', 'unclear', 'unassessed']);
   if (rs.lastForm && typeof rs.lastForm === 'object') s.lastForm = { q: str(rs.lastForm.q), e1: str(rs.lastForm.e1), e2: str(rs.lastForm.e2) };
-  eachEntry(rs.reviews, (d, v) => { const x = normReview(v); if (x) s.reviews[d] = x; });
-  eachEntry(rs.domainOutcomes, (d, v) => { const x = normOutcome(v); if (x) s.domainOutcomes[d] = x; });
+  // Legacy versions stored review/outcome/rating/status/order details globally by domain.
+  // That caused Cloud 5 history to bleed into Cloud 6. Migrate those old values ONLY into the Cloud 5 topic.
+  const legacy = {};
+  const leg = d => legacy[d] || (legacy[d] = {});
+  eachEntry(rs.reviews, (d, v) => { const x = normReview(v); if (x) leg(d).review = x; });
+  eachEntry(rs.domainOutcomes, (d, v) => { const x = normOutcome(v); if (x) leg(d).outcome = x; });
   eachEntry(rs.domainRatings, (d, v) => {
     const p = parseRating(v);
-    if (p.diff) s.domainRatings[d] = p.diff;
-    if (p.outcome && !s.domainOutcomes[d]) s.domainOutcomes[d] = p.outcome;
+    if (p.diff) leg(d).difficulty = p.diff;
+    if (p.outcome && !leg(d).outcome) leg(d).outcome = p.outcome;
   });
-  eachEntry(rs.domainStatuses, (d, v) => { const x = normStatus(v); if (x) s.domainStatuses[d] = x; });
-  eachEntry(rs.domainDetails, (d, v) => { const x = normDetail(v); if (x) s.domainDetails[d] = x; });
+  eachEntry(rs.domainStatuses, (d, v) => { const x = normStatus(v); if (x) leg(d).status = x; });
+  eachEntry(rs.domainDetails, (d, v) => {
+    const x = normDetail(v);
+    if (x && (x.orderNumber || x.price || x.notes)) leg(d).details = {orderNumber:x.orderNumber||'',price:x.price||'',notes:x.notes||''};
+  });
+  if (Object.keys(legacy).length) {
+    let seedTopic = findTopicByKey(db, topicKey(SEED_TOPIC.query, SEED_TOPIC.anyTerms));
+    if (!seedTopic) { seedTopic = newTopic(SEED_TOPIC.query, SEED_TOPIC.anyTerms); db.topics[seedTopic.id] = seedTopic; }
+    seedTopic.annotations = seedTopic.annotations || {};
+    Object.entries(legacy).forEach(([d, v]) => { seedTopic.annotations[d] = mergeAnnotation(seedTopic.annotations[d], v); });
+  }
   eachEntry(rs.qualityAssessments, (d, v) => { const x = normQuality(v); if (x) s.qualityAssessments[d] = x; });
   const m = raw.meta && typeof raw.meta === 'object' ? raw.meta : {};
   db.meta = { ...db.meta, ...m, schema: SCHEMA, rev: num(m.rev), seedVersion: num(m.seedVersion) };
@@ -488,11 +533,7 @@ function mergeDB(dst, src) {
     dst.topics[t.id] = t; topics++; domains += t.results.length;
   });
   const a = dst.settings, b = src.settings;
-  ['reviews', 'domainOutcomes', 'domainRatings', 'domainStatuses', 'qualityAssessments'].forEach(k => Object.assign(a[k], b[k]));
-  Object.entries(b.domainDetails).forEach(([d, v]) => {
-    const x = a.domainDetails[d] ?? (a.domainDetails[d] = { orderNumber: '', price: '', notes: '' });
-    Object.entries(v).forEach(([f, val]) => { if (val !== '' && val != null) x[f] = val; });
-  });
+  Object.assign(a.qualityAssessments, b.qualityAssessments);
   a.estimatedCredits = Math.min(a.estimatedCredits, b.estimatedCredits);
   return { topics, domains };
 }
@@ -554,30 +595,35 @@ function snapshotNow() {
 
 /* ================= seed ================= */
 function applySeed(db) {
-  const s = db.settings;
-  const det = d => s.domainDetails[d] ?? (s.domainDetails[d] = { orderNumber: '', price: '', notes: '' });
-  SEED.forEach(([d, , order, price, outcome, diff, note]) => {
-    if (outcome && !s.domainOutcomes[d]) s.domainOutcomes[d] = outcome;
-    if (diff && !s.domainRatings[d] && s.domainOutcomes[d] === 'approved') s.domainRatings[d] = diff;
-    const x = det(d);
-    if (!x.orderNumber && order) x.orderNumber = order;
-    if (!x.price && price) x.price = price;
-    if (!x.notes && note) x.notes = note;
-  });
-
-  // Recovery/history belongs to On Cloud 5, not On Cloud 6.
+  // Recovery/history belongs to On Cloud 5 only.
   let t = findTopicByKey(db, topicKey(SEED_TOPIC.query, SEED_TOPIC.anyTerms));
   if (!t) { t = newTopic(SEED_TOPIC.query, SEED_TOPIC.anyTerms); db.topics[t.id] = t; }
+  t.annotations = t.annotations || {};
+
+  const ann = d => t.annotations[d] || (t.annotations[d] = {});
+  SEED.forEach(([d, , order, price, outcome, diff, note]) => {
+    const a = ann(d);
+    if (outcome && !a.outcome) a.outcome = outcome;
+    if (diff && !a.difficulty && (a.outcome || outcome) === 'approved') a.difficulty = diff;
+    a.details = a.details || {orderNumber:'',price:'',notes:''};
+    if (!a.details.orderNumber && order) a.details.orderNumber = order;
+    if (!a.details.price && price) a.details.price = price;
+    if (!a.details.notes && note) a.details.notes = note;
+  });
 
   const holder = (d, title) => ({ domain: d, url: 'https://' + d + '/', title, snippet: '', foundAt: now(), sourceGl: '', usFocused: false, manualKnown: true, manualSource: 'notes' });
   SEED.forEach(r => addResult(t, holder(r[0], r[1])));
   SEED_CANDIDATES.forEach(([d, title, note]) => {
     addResult(t, holder(d, title));
-    if (note) { const x = det(d); if (!x.notes) x.notes = note; }
+    if (note) {
+      const a = ann(d);
+      a.details = a.details || {orderNumber:'',price:'',notes:''};
+      if (!a.details.notes) a.details.notes = note;
+    }
   });
 
-  // Version 1 mistakenly placed note placeholders in On Cloud 6.
-  // Remove only untouched FROM NOTES placeholders there. Real Serper hits stay in On Cloud 6.
+  // Earlier versions accidentally inserted note placeholders into On Cloud 6.
+  // Remove only FROM NOTES placeholders there. Real search results remain, but now start with their own blank category record.
   let moved = 0;
   const old = findTopicByKey(db, topicKey(OLD_SEED_TOPIC.query, OLD_SEED_TOPIC.anyTerms));
   if (old && old.id !== t.id) {
@@ -585,9 +631,9 @@ function applySeed(db) {
     old.results = old.results.filter(r => !(r.manualKnown && r.manualSource === 'notes'));
     moved = before - old.results.length;
     idxCache.delete(old);
+    old.annotations = old.annotations || {};
+    // Do not copy Cloud 5 annotations into Cloud 6.
     if (moved) old.updatedAt = now();
-
-    // If the mistaken topic contained only seeded placeholders and never searched, remove the empty shell.
     if (!old.results.length && !(old.state && old.state.totalCalls)) delete db.topics[old.id];
   }
 
@@ -596,24 +642,61 @@ function applySeed(db) {
   return moved;
 }
 
-/* ================= per-domain accessors / setters (global across topics) ================= */
+/* ================= per-topic domain accessors / setters =================
+   Review/outcome/rating/status/order details are category-specific.
+   Quality assessment remains global because it describes the company itself. */
 const S = () => DB.settings;
-const rvOf = d => S().reviews[d] || '';
-const ocOf = d => S().domainOutcomes[d] || '';
-const dfOf = d => S().domainRatings[d] || '';
-const effDiff = d => ocOf(d) === 'approved' ? dfOf(d) : '';
-const stOf = d => S().domainStatuses[d] || '';
-const dtOf = d => S().domainDetails[d] || null;
+function topicRef(topic) {
+  if (topic && typeof topic === 'object') return topic;
+  if (typeof topic === 'string') return DB.topics[topic] || null;
+  return (typeof UI !== 'undefined' && UI.topicId) ? DB.topics[UI.topicId] : null;
+}
+function annotationOf(d, topic, create) {
+  const t = topicRef(topic);
+  if (!t) return null;
+  t.annotations = t.annotations || {};
+  if (!t.annotations[d] && create) t.annotations[d] = {};
+  return t.annotations[d] || null;
+}
+const rvOf = (d, t) => (annotationOf(d,t,false) || {}).review || '';
+const ocOf = (d, t) => (annotationOf(d,t,false) || {}).outcome || '';
+const dfOf = (d, t) => (annotationOf(d,t,false) || {}).difficulty || '';
+const effDiff = (d, t) => ocOf(d,t) === 'approved' ? dfOf(d,t) : '';
+const stOf = (d, t) => (annotationOf(d,t,false) || {}).status || '';
+const dtOf = (d, t) => (annotationOf(d,t,false) || {}).details || null;
 const qaOf = d => S().qualityAssessments[d] || null;
 const hasDetail = x => !!(x && (x.orderNumber || x.price || x.notes));
-function put(map, d, v) { if (v) S()[map][d] = v; else delete S()[map][d]; }
-function setReview(d, v) { put('reviews', d, v); saveNow(); }
-function setOutcome(d, v) { put('domainOutcomes', d, v); saveNow(); }
-function setDiff(d, v) { put('domainRatings', d, v); if (v) S().domainOutcomes[d] = 'approved'; saveNow(); } // difficulty implies Approved
-function setStatus(d, v) { put('domainStatuses', d, v); saveNow(); }
-function setDetail(d, field, val) {
-  const x = S().domainDetails[d] ?? (S().domainDetails[d] = { orderNumber: '', price: '', notes: '' });
-  x[field] = val; saveSoon();
+function cleanAnnotation(d, t) {
+  const a = annotationOf(d,t,false);
+  if (!a) return;
+  if (a.details && !hasDetail(a.details)) delete a.details;
+  if (!a.review && !a.outcome && !a.difficulty && !a.status && !a.details) delete topicRef(t).annotations[d];
+}
+function setReview(d, v, t) {
+  const a = annotationOf(d,t,true);
+  if (v) a.review = v; else delete a.review;
+  cleanAnnotation(d,t); saveNow();
+}
+function setOutcome(d, v, t) {
+  const a = annotationOf(d,t,true);
+  if (v) a.outcome = v; else delete a.outcome;
+  cleanAnnotation(d,t); saveNow();
+}
+function setDiff(d, v, t) {
+  const a = annotationOf(d,t,true);
+  if (v) { a.difficulty = v; a.outcome = 'approved'; } else delete a.difficulty;
+  cleanAnnotation(d,t); saveNow();
+}
+function setStatus(d, v, t) {
+  const a = annotationOf(d,t,true);
+  if (v) a.status = v; else delete a.status;
+  cleanAnnotation(d,t); saveNow();
+}
+function setDetail(d, field, val, t) {
+  const a = annotationOf(d,t,true);
+  a.details = a.details || { orderNumber:'', price:'', notes:'' };
+  a.details[field] = val;
+  cleanAnnotation(d,t); saveSoon();
 }
 
 /* ================= article / US heuristics (view-only, never deletes) ================= */
@@ -643,23 +726,23 @@ const F_OPTS = {
   qualityFilter: ['Quality Companies', [['all', 'All companies'], ['quality', 'Quality only'], ['below', 'Below threshold'], ['unclear', 'Needs review'], ['unassessed', 'Unassessed']]]
 };
 function activeFilters() { return Object.keys(F_OPTS).filter(k => S()[k] !== 'all').length + (UI.find ? 1 : 0); }
-function passes(r) {
-  const s = S(), d = r.domain;
+function passes(r, topic) {
+  const s = S(), d = r.domain, t = topicRef(topic);
   if (s.hideArticles && isArticle(r)) return false;
   if (s.countryFilter === 'us' && !isUS(r)) return false;
   if (s.countryFilter === 'usOnly' && !d.endsWith('.us')) return false;
-  const rv = rvOf(d);
+  const rv = rvOf(d, t);
   if (s.reviewFilter === 'green' && rv !== 'green') return false;
   if (s.reviewFilter === 'red' && rv !== 'red') return false;
   if (s.reviewFilter === 'unmarked' && rv) return false;
-  const oc = ocOf(d);
+  const oc = ocOf(d, t);
   if (s.outcomeFilter === 'approved' && oc !== 'approved') return false;
   if (s.outcomeFilter === 'rejected' && oc !== 'rejected') return false;
   if (s.outcomeFilter === 'unrated' && oc) return false;
-  const df = effDiff(d);
+  const df = effDiff(d, t);
   if (s.difficultyFilter === 'unratedApproved') { if (oc !== 'approved' || df) return false; }
   else if (s.difficultyFilter !== 'all' && df !== s.difficultyFilter) return false;
-  const st = stOf(d);
+  const st = stOf(d, t);
   if (s.statusFilter === 'none') { if (st) return false; }
   else if (s.statusFilter !== 'all' && st !== s.statusFilter) return false;
   const qa = qaOf(d);
@@ -673,11 +756,11 @@ function passes(r) {
 const CSV_COLS = ['Search topic', 'Must also contain (OR)', 'Domain', 'Review', 'Outcome', 'Rating', 'Status', 'Quality company', 'Quality score', 'Quality evidence coverage', 'Order number', 'Price', 'Notes', 'Article-like', 'Direct page link'];
 const csvCell = v => { v = String(v ?? ''); return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
 function csvRow(t, r) {
-  const d = r.domain, oc = ocOf(d), x = dtOf(d) || {};
-  const rv = rvOf(d);
+  const d = r.domain, oc = ocOf(d, t), x = dtOf(d, t) || {};
+  const rv = rvOf(d, t);
   const qa = qaOf(d);
-  return [t.query, t.anyTerms.join(' OR '), d, rv ? rv[0].toUpperCase() + rv.slice(1) : '', OUT_LABEL[oc], oc === 'approved' ? (DIFF_LABEL[dfOf(d)] || 'Unrated approved') : '',
-    STATUS_PLAIN[stOf(d)] || '', qa ? QUALITY_LABEL[qa.status] : 'Unassessed', qa ? qa.score : '', qa ? qa.coverage + '%' : '',
+  return [t.query, t.anyTerms.join(' OR '), d, rv ? rv[0].toUpperCase() + rv.slice(1) : '', OUT_LABEL[oc], oc === 'approved' ? (DIFF_LABEL[dfOf(d, t)] || 'Unrated approved') : '',
+    STATUS_PLAIN[stOf(d, t)] || '', qa ? QUALITY_LABEL[qa.status] : 'Unassessed', qa ? qa.score : '', qa ? qa.coverage + '%' : '',
     x.orderNumber || '', x.price || '', x.notes || '', isArticle(r) ? 'Yes' : 'No', r.url];
 }
 function csvFor(topics) {
@@ -1201,7 +1284,7 @@ function renderTopicView() {
 function renderRows() {
   const t = DB.topics[UI.topicId];
   UI.idx = domainIndex(t); UI.nums = new Map(t.results.map((r, i) => [r.domain, i + 1]));
-  const list = t.results.filter(passes), shown = list.slice(0, UI.limit);
+  const list = t.results.filter(r => passes(r, t)), shown = list.slice(0, UI.limit);
   $('#rows').innerHTML = shown.map(r => rowHtml(r, UI.nums.get(r.domain), false)).join('') || '<p class="muted pad">No domains match these filters.</p>';
   $('#more-wrap').innerHTML = list.length > shown.length ? `<button class="btn" data-act="more">Show ${Math.min(CHUNK, list.length - shown.length)} more</button>` : '';
   $('#count').textContent = `${list.length} shown • ${t.results.length} total`;
@@ -1209,10 +1292,10 @@ function renderRows() {
 }
 function updateCount() {
   const t = DB.topics[UI.topicId];
-  if (t) $('#count').textContent = `${t.results.filter(passes).length} shown • ${t.results.length} total`;
+  if (t) $('#count').textContent = `${t.results.filter(r => passes(r, t)).length} shown • ${t.results.length} total`;
 }
 function rowHtml(r, n, stale) {
-  const d = r.domain, oc = ocOf(d), df = effDiff(d), st = stOf(d), rv = rvOf(d), open = UI.openRows.has(d), link = safeUrl(r.url);
+  const t = DB.topics[UI.topicId], d = r.domain, oc = ocOf(d,t), df = effDiff(d,t), st = stOf(d,t), rv = rvOf(d,t), open = UI.openRows.has(d), link = safeUrl(r.url);
   const tags = [];
   if (r.manualKnown) tags.push(`<span class="bdg">${r.manualSource === 'user' ? 'MANUAL' : 'FROM NOTES'}</span>`);
   if (isArticle(r)) tags.push('<span class="bdg art">ARTICLE?</span>');
@@ -1229,11 +1312,11 @@ function rowHtml(r, n, stale) {
     ${open ? moreHtml(r) : ''}</article>`;
 }
 function moreHtml(r) {
-  const d = r.domain, oc = ocOf(d), x = dtOf(d) || {}, showDet = stOf(d) === 'delivery' || hasDetail(x) || UI.detOpen.has(d);
+  const t = DB.topics[UI.topicId], d = r.domain, oc = ocOf(d,t), x = dtOf(d,t) || {}, showDet = stOf(d,t) === 'delivery' || hasDetail(x) || UI.detOpen.has(d);
   const seg = [['approved', 'Approved / refunded'], ['rejected', 'Rejected'], ['', 'Unrated']].map(([k, l]) => `<button class="${oc === k ? 'on ' + k : ''}" data-act="oc" data-v="${k}">${l}</button>`).join('');
   return `<div class="more"><div class="seg" role="group" aria-label="Outcome">${seg}</div>
-    <div class="two"><label>Difficulty<select data-chg="df">${optHtml(DIFF_OPTS, effDiff(d))}</select></label>
-    <label>Status<select data-chg="st">${optHtml(STATUS_OPTS, stOf(d))}</select></label></div>
+    <div class="two"><label>Difficulty<select data-chg="df">${optHtml(DIFF_OPTS, effDiff(d,t))}</select></label>
+    <label>Status<select data-chg="st">${optHtml(STATUS_OPTS, stOf(d,t))}</select></label></div>
     ${showDet ? `<div class="det"><label>Order number<input type="text" data-inp="orderNumber" value="${esc(x.orderNumber || '')}"></label>
     <label>Price<input type="text" data-inp="price" value="${esc(x.price || '')}"></label>
     <label class="wide">Notes<textarea data-inp="notes" rows="2">${esc(x.notes || '')}</textarea></label></div>` : '<button class="lnk" data-act="det">＋ Order number / price / notes</button>'}
@@ -1242,7 +1325,7 @@ function moreHtml(r) {
 function refreshRow(d) {
   const el = document.querySelector('.row[data-d="' + CSS.escape(d) + '"]'), r = UI.idx.get(d);
   if (!el || !r) return;
-  el.outerHTML = rowHtml(r, UI.nums.get(d), !passes(r)); // edited rows stay put (dimmed if filtered out) until the next refresh
+  el.outerHTML = rowHtml(r, UI.nums.get(d), !passes(r, DB.topics[UI.topicId])); // edited rows stay put (dimmed if filtered out) until the next refresh
   updateCount(); $('#fbtn').textContent = filterBtnLabel();
 }
 function renderAll() {
@@ -1352,8 +1435,8 @@ const ACT = {
   filters: () => { UI.showFilters = !UI.showFilters; $('#filters').hidden = !UI.showFilters; $('#fbtn').textContent = filterBtnLabel(); },
   more: () => { UI.limit += CHUNK; renderRows(); },
   toggle: el => { const d = rowDomain(el); if (UI.openRows.has(d)) UI.openRows.delete(d); else UI.openRows.add(d); refreshRow(d); },
-  rv: el => { const d = rowDomain(el); setReview(d, rvOf(d) === el.dataset.v ? '' : el.dataset.v); refreshRow(d); },
-  oc: el => { const d = rowDomain(el); setOutcome(d, el.dataset.v); refreshRow(d); },
+  rv: el => { const d = rowDomain(el), t = DB.topics[UI.topicId]; setReview(d, rvOf(d,t) === el.dataset.v ? '' : el.dataset.v, t); refreshRow(d); },
+  oc: el => { const d = rowDomain(el), t = DB.topics[UI.topicId]; setOutcome(d, el.dataset.v, t); refreshRow(d); },
   det: el => { const d = rowDomain(el); UI.detOpen.add(d); refreshRow(d); }
 };
 let findTimer = 0;
@@ -1383,11 +1466,11 @@ function init() {
     if (!k) { if (el.id === 'usOnly') persistForm(); return; }
     if (k === 'flt') { S()[el.dataset.k] = el.value; saveNow(); UI.limit = CHUNK; renderRows(); }
     else if (k === 'hide') { S().hideArticles = el.checked; saveNow(); UI.limit = CHUNK; renderRows(); }
-    else { const d = rowDomain(el); (k === 'df' ? setDiff : setStatus)(d, el.value); refreshRow(d); }
+    else { const d = rowDomain(el), t = DB.topics[UI.topicId]; (k === 'df' ? setDiff : setStatus)(d, el.value, t); refreshRow(d); }
   });
   document.addEventListener('input', e => {
     const el = e.target;
-    if (el.dataset.inp) { setDetail(rowDomain(el), el.dataset.inp, el.value); return; }
+    if (el.dataset.inp) { setDetail(rowDomain(el), el.dataset.inp, el.value, DB.topics[UI.topicId]); return; }
     if (el.id === 'find') { clearTimeout(findTimer); findTimer = setTimeout(() => { UI.find = el.value.trim().toLowerCase(); UI.limit = CHUNK; renderRows(); }, 150); return; }
     if (el.closest('#form')) { persistForm(); updateSearchInfo(); }
   });
