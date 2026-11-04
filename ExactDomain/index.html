@@ -533,8 +533,21 @@ function mergeDB(dst, src) {
     dst.topics[t.id] = t; topics++; domains += t.results.length;
   });
   const a = dst.settings, b = src.settings;
+
+  // Backup wins for user settings/preferences. Topic-specific annotations
+  // (review/outcome/rating/status/order details) are merged above with their topics.
+  a.countryFilter = b.countryFilter;
+  a.usSearchOnly = b.usSearchOnly;
+  a.estimatedCredits = b.estimatedCredits;
+  a.hideArticles = b.hideArticles;
+  a.reviewFilter = b.reviewFilter;
+  a.outcomeFilter = b.outcomeFilter;
+  a.difficultyFilter = b.difficultyFilter;
+  a.statusFilter = b.statusFilter;
+  a.qualityFilter = b.qualityFilter;
+  a.lastForm = { ...b.lastForm };
   Object.assign(a.qualityAssessments, b.qualityAssessments);
-  a.estimatedCredits = Math.min(a.estimatedCredits, b.estimatedCredits);
+
   return { topics, domains };
 }
 
