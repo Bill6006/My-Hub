@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '1.1.12';
+  const APP_VERSION = '1.1.13';
   const SCHEMA_VERSION = 3;
   const STORAGE_KEY = 'tyreeHub.state.v1';
   const ROLLBACK_KEY = 'tyreeHub.rollback.v1';
@@ -220,6 +220,7 @@
   let draggedAppId = null;
   const dialogHistory = [];
   const siteIconCandidateCache = new Map();
+  const sharperIconCache = new Map();
 
   function deepClone(value) {
     return JSON.parse(JSON.stringify(value));
@@ -675,6 +676,34 @@
     return promise;
   }
 
+  function isTinyIcon(image) {
+    const isVector = /^data:image\/svg|\.svg(?:[?#]|$)/i.test(image.src);
+    return !isVector && image.naturalWidth < 128;
+  }
+
+  // Some sites list a tiny browser-tab icon first, which looks blurry on a tile.
+  // This looks in that site's own folder for a full-size one and returns its URL, or '' if there is none.
+  function findSharperIconUrl(rawUrl, candidates) {
+    if (sharperIconCache.has(rawUrl)) return sharperIconCache.get(rawUrl);
+
+    const promise = (async () => {
+      const folder = new URL('./', rawUrl).href;
+      const fullSize = ['icons/icon-512.png', 'icon-512.png'].map(name => new URL(name, folder).href);
+      const ownIcons = candidates.filter(candidate => candidate.startsWith(folder));
+      for (const url of new Set([...fullSize, ...ownIcons])) {
+        const probe = document.createElement('img');
+        probe.referrerPolicy = 'no-referrer';
+        probe.src = url;
+        const loaded = await probe.decode().then(() => true, () => false);
+        if (loaded && !isTinyIcon(probe)) return url;
+      }
+      return '';
+    })();
+
+    sharperIconCache.set(rawUrl, promise);
+    return promise;
+  }
+
   function loadSiteIcon(container, app) {
     const appName = String(app.name || '').toLowerCase();
     const appUrl = String(app.url || '').toLowerCase();
@@ -720,7 +749,16 @@
         image.src = candidates[index++];
       };
 
-      image.addEventListener('load', () => {
+      image.addEventListener('load', async () => {
+        image.removeEventListener('error', tryNext);
+        if (isTinyIcon(image)) {
+          const tinyUrl = image.src;
+          const sharperUrl = await findSharperIconUrl(app.url, candidates);
+          if (sharperUrl) {
+            image.src = sharperUrl;
+            await image.decode().catch(() => { image.src = tinyUrl; });
+          }
+        }
         container.replaceChildren(image);
         container.classList.add('has-site-icon');
       }, { once: true });

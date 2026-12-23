@@ -1,6 +1,8 @@
 'use strict';
 
-const CACHE_VERSION = 'tyree-hub-shell-v1.1.12';
+// Other apps on this address keep their offline copies in the same storage, so only caches with this prefix are ours to delete.
+const CACHE_PREFIX = 'tyree-hub-shell-';
+const CACHE_VERSION = `${CACHE_PREFIX}v1.1.13`;
 const APP_SHELL = [
   './',
   './index.html',
@@ -25,7 +27,7 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(key => key !== CACHE_VERSION).map(key => caches.delete(key))))
+      .then(keys => Promise.all(keys.filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE_VERSION).map(key => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });
