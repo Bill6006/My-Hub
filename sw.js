@@ -2,7 +2,7 @@
 
 // Other apps on this address keep their offline copies in the same storage, so only caches with this prefix are ours to delete.
 const CACHE_PREFIX = 'tyree-hub-shell-';
-const CACHE_VERSION = `${CACHE_PREFIX}v1.1.13`;
+const CACHE_VERSION = `${CACHE_PREFIX}v1.1.14`;
 const APP_SHELL = [
   './',
   './index.html',

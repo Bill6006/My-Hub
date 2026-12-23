@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '1.1.13';
+  const APP_VERSION = '1.1.14';
   const SCHEMA_VERSION = 3;
   const STORAGE_KEY = 'tyreeHub.state.v1';
   const ROLLBACK_KEY = 'tyreeHub.rollback.v1';
@@ -676,13 +676,41 @@
     return promise;
   }
 
-  function isTinyIcon(image) {
-    const isVector = /^data:image\/svg|\.svg(?:[?#]|$)/i.test(image.src);
-    return !isVector && image.naturalWidth < 128;
+  async function isTinyIcon(image) {
+    if (image.naturalWidth >= 128) return false;
+    if (!/^data:image\/svg|\.svg(?:[?#]|$)/i.test(image.src)) return true;
+    // A real SVG is sharp at any size, but some only wrap a tiny picture.
+    try {
+      const response = await fetch(image.src);
+      return response.ok && /<image[\s>]/i.test(await response.text());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // The full-size icons a site lists for installing it, biggest first. Only readable for sites on this address.
+  async function manifestIconUrls(rawUrl) {
+    try {
+      const pageUrl = new URL(rawUrl);
+      if (pageUrl.origin !== window.location.origin) return [];
+      const page = await fetch(pageUrl.href, { credentials: 'same-origin', cache: 'force-cache' });
+      const doc = new DOMParser().parseFromString(await page.text(), 'text/html');
+      const link = doc.querySelector('link[rel~="manifest"][href]');
+      if (!link) return [];
+      const manifestUrl = new URL(link.getAttribute('href'), pageUrl.href).href;
+      const manifest = await (await fetch(manifestUrl)).json();
+      return manifest.icons
+        .filter(icon => String(icon.purpose || 'any').split(/\s+/).includes('any'))
+        .map(icon => ({ url: new URL(icon.src, manifestUrl).href, size: parseInt(icon.sizes, 10) || 0 }))
+        .sort((a, b) => b.size - a.size)
+        .map(icon => icon.url);
+    } catch (_) {
+      return [];
+    }
   }
 
   // Some sites list a tiny browser-tab icon first, which looks blurry on a tile.
-  // This looks in that site's own folder for a full-size one and returns its URL, or '' if there is none.
+  // This looks for that site's own full-size one and returns its URL, or '' if there is none.
   function findSharperIconUrl(rawUrl, candidates) {
     if (sharperIconCache.has(rawUrl)) return sharperIconCache.get(rawUrl);
 
@@ -690,12 +718,12 @@
       const folder = new URL('./', rawUrl).href;
       const fullSize = ['icons/icon-512.png', 'icon-512.png'].map(name => new URL(name, folder).href);
       const ownIcons = candidates.filter(candidate => candidate.startsWith(folder));
-      for (const url of new Set([...fullSize, ...ownIcons])) {
+      for (const url of new Set([...await manifestIconUrls(rawUrl), ...fullSize, ...ownIcons])) {
         const probe = document.createElement('img');
         probe.referrerPolicy = 'no-referrer';
         probe.src = url;
         const loaded = await probe.decode().then(() => true, () => false);
-        if (loaded && !isTinyIcon(probe)) return url;
+        if (loaded && !(await isTinyIcon(probe))) return url;
       }
       return '';
     })();
@@ -751,7 +779,7 @@
 
       image.addEventListener('load', async () => {
         image.removeEventListener('error', tryNext);
-        if (isTinyIcon(image)) {
+        if (await isTinyIcon(image)) {
           const tinyUrl = image.src;
           const sharperUrl = await findSharperIconUrl(app.url, candidates);
           if (sharperUrl) {
